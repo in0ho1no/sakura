@@ -18,7 +18,6 @@ vcpkg_extract_source_archive(
   DARKMODELIB_ROOT
   ARCHIVE "${DARKMODELIB_ARCHIVE}"
   NO_REMOVE_ONE_LEVEL
-  PATCHES selected-tab-clip.patch
 )
 
 vcpkg_cmake_configure(
