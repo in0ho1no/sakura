@@ -1334,6 +1334,16 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 		RECT rcItem = lpdis->rcItem;
 		RECT rcFullItem(rcItem);
 
+		// darkmodelib が除外した選択タブを、この項目の描画中だけ描画範囲へ戻す。
+		const int savedDC = bSelected ? ::SaveDC(hdc) : 0;
+		if( savedDC ){
+			HRGN itemRegion = ::CreateRectRgnIndirect(&rcItem);
+			if( itemRegion ){
+				::ExtSelectClipRgn(hdc, itemRegion, RGN_OR);
+				::DeleteObject(itemRegion);
+			}
+		}
+
 		// 状態に従ってテキストと背景色を決める
 
 		// 背景描画
@@ -1436,6 +1446,10 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 		// タブを閉じるボタンを描画
 		if( bDrawTabCloseBtn ){
 			DrawTabCloseBtn( gr, &rcGetItemRect, bSelected, (nTabIndex == m_nTabHover) && m_bTabCloseHover );
+		}
+
+		if( savedDC ){
+			::RestoreDC(hdc, savedDC);
 		}
 
 		// Vista以降ではオーナードロータブに自動で3D枠が描画されてしまうため、
