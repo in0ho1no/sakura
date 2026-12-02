@@ -1402,16 +1402,21 @@ struct TabBarInitializationTest : public ::testing::Test, public EditorTestSuite
 	using WindowDcHolder = cxx::ResourceHolder<&::ReleaseDC>;
 
 	/*!
-	 * 全体を再描画したときに親へ通知されたタブを記録する
+	 * 全体を再描画したときに親へ通知されたタブと、選択タブより後に通知されたタブの描画範囲を記録する
 	 */
 	struct TabDrawItemProbe {
 		HWND tab;
 		HWND parent;
+		UINT selected;
+		RECT selectedRect;
 		std::vector<UINT> drawnItems;
+		bool selectedNotified = false;
+		bool laterTabsDrawable = true;
+		bool selectedDrawableFromLaterTabs = false;
 		bool attached = false;
 
-		explicit TabDrawItemProbe(HWND hwndTab)
-			: tab(hwndTab), parent(::GetParent(hwndTab))
+		TabDrawItemProbe(HWND hwndTab, UINT selectedIndex, const RECT& selectedItemRect)
+			: tab(hwndTab), parent(::GetParent(hwndTab)), selected(selectedIndex), selectedRect(selectedItemRect)
 		{
 			drawnItems.reserve(TabCtrl_GetItemCount(tab));
 		}
@@ -1438,7 +1443,7 @@ struct TabBarInitializationTest : public ::testing::Test, public EditorTestSuite
 		}
 
 		/*!
-		 * 対象タブの描画通知だけを記録し、元の親描画処理へ引き渡す
+		 * 対象タブの描画通知と、親の描画処理に入る時点の描画範囲を記録し、元の親描画処理へ引き渡す
 		 */
 		static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
 			UINT_PTR, DWORD_PTR reference)
@@ -1448,6 +1453,15 @@ struct TabBarInitializationTest : public ::testing::Test, public EditorTestSuite
 				const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
 				if (item.CtlType == ODT_TAB && item.hwndItem == probe.tab) {
 					probe.drawnItems.push_back(item.itemID);
+					if (item.itemID == probe.selected) {
+						probe.selectedNotified = true;
+					} else if (probe.selectedNotified) {
+						// 自分の矩形には描けて、描画済みの選択タブの矩形には描けないことを区別して記録する
+						probe.laterTabsDrawable = probe.laterTabsDrawable
+							&& ::RectVisible(item.hDC, &item.rcItem) != FALSE;
+						probe.selectedDrawableFromLaterTabs = probe.selectedDrawableFromLaterTabs
+							|| ::RectVisible(item.hDC, &probe.selectedRect) != FALSE;
+					}
 				}
 			}
 			return ::DefSubclassProc(hwnd, message, wparam, lparam);
@@ -1602,7 +1616,23 @@ struct TabBarInitializationTest : public ::testing::Test, public EditorTestSuite
 		}
 	}
 
-	// 同じタブの同じ領域を描画の前後で比較する。
+	/*!
+	 * 閉じるボタンありの描画を確認する3つのタブと、選択した中央タブで画素を読む位置
+	 */
+	struct OwnerDrawTabs {
+		static constexpr int CenterTab = 1;
+
+		HWND tab = nullptr;
+		RECT center{};		//!< 選択した中央タブ
+		RECT name{};		//!< 中央タブのうち、タブ名を描く左半分
+		RECT button{};		//!< 中央タブのうち、閉じるボタンを描く右端
+		POINT onName{};		//!< 中央タブのタブ名の上
+		POINT offCenter{};	//!< 中央タブの外(左隣のタブの上)
+	};
+
+	/*!
+	 * タブの指定した領域の画素を読み取る
+	 */
 	static void ReadPixels(HWND tab, const RECT& area, std::vector<COLORREF>& pixels)
 	{
 		WindowDcHolder dc(tab);
@@ -1620,9 +1650,132 @@ struct TabBarInitializationTest : public ::testing::Test, public EditorTestSuite
 		}
 	}
 
-	// 枠の直線部分とタブ内部を、同じ高さで比較する。
+	/*!
+	 * タブ全体を再描画する
+	 */
+	static void Repaint(HWND tab)
+	{
+		ASSERT_TRUE(::RedrawWindow(tab, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW));
+	}
+
+	/*!
+	 * タブ上のマウス位置を通知してから、タブ全体を再描画する
+	 */
+	static void MovePointerAndRepaint(HWND tab, POINT point)
+	{
+		::SendMessageW(tab, WM_MOUSEMOVE, 0, MAKELPARAM(point.x, point.y));
+		ASSERT_NO_FATAL_FAILURE(Repaint(tab));
+	}
+
+	/*!
+	 * 閉じるボタンありのタブを3つにして中央を選び、画素を読む位置を求める
+	 */
+	void PrepareOwnerDrawTabs(bool darkMode, EDispTabClose closeMode, OwnerDrawTabs& tabs) const
+	{
+		// タブ名を変えてもタブ幅が変わらないよう、等幅のタブにする
+		auto& settings = GetDllShareData().m_Common.m_sTabBar;
+		settings.m_bSameTabWidth = TRUE;
+		settings.m_bDispTabClose = closeMode;
+		ApplySettings(true, darkMode);
+		tabs.tab = FindTabControl();
+		ASSERT_THAT(tabs.tab, NotNull());
+		ASSERT_TRUE(::IsWindowVisible(tabs.tab));
+		ASSERT_NE(::GetWindowLongPtrW(tabs.tab, GWL_STYLE) & TCS_OWNERDRAWFIXED, 0);
+		ASSERT_EQ(TabCtrl_GetItemCount(tabs.tab), 1);
+
+		// 選択タブの左右に隣のタブを置くため、所有するコントロールに検証用の項目を追加する
+		wchar_t label[] = L"I";
+		TCITEMW item{};
+		item.mask = TCIF_TEXT;
+		item.pszText = label;
+		for (int index = 1; index < 3; ++index) {
+			ASSERT_EQ(TabCtrl_InsertItem(tabs.tab, index, &item), index);
+		}
+
+		// 短い名前が切り詰められない幅にしてから、中央を選ぶ
+		ASSERT_TRUE(TabCtrl_GetItemRect(tabs.tab, OwnerDrawTabs::CenterTab, &tabs.center));
+		const int height = tabs.center.bottom - tabs.center.top;
+		ASSERT_GE(height, 6);
+		TabCtrl_SetItemSize(tabs.tab, 5 * height, height);
+		TabCtrl_SetCurSel(tabs.tab, OwnerDrawTabs::CenterTab);
+		ASSERT_EQ(TabCtrl_GetCurSel(tabs.tab), OwnerDrawTabs::CenterTab);
+		ASSERT_TRUE(TabCtrl_GetItemRect(tabs.tab, OwnerDrawTabs::CenterTab, &tabs.center));
+
+		const auto& center = tabs.center;
+		tabs.onName = { (center.left + center.right) / 2, (center.top + center.bottom) / 2 };
+		tabs.offCenter = { center.left - 4, tabs.onName.y };
+		tabs.name = { center.left + 2, center.top + 2, tabs.onName.x, center.bottom - 2 };
+		tabs.button = { center.right - height, tabs.name.top, center.right - 2, tabs.name.bottom };
+	}
+
+	/*!
+	 * 選択タブの名前を変えると、名前を描く領域の画素が変わることを確認する
+	 */
+	static void ExpectSelectedLabelPainted(const OwnerDrawTabs& tabs)
+	{
+		std::vector<COLORREF> before, after;
+		ASSERT_NO_FATAL_FAILURE(MovePointerAndRepaint(tabs.tab, tabs.offCenter));
+		ASSERT_NO_FATAL_FAILURE(ReadPixels(tabs.tab, tabs.name, before));
+
+		wchar_t otherLabel[] = L"W";
+		TCITEMW item{};
+		item.mask = TCIF_TEXT;
+		item.pszText = otherLabel;
+		ASSERT_TRUE(TabCtrl_SetItem(tabs.tab, OwnerDrawTabs::CenterTab, &item));
+		ASSERT_NO_FATAL_FAILURE(Repaint(tabs.tab));
+		ASSERT_NO_FATAL_FAILURE(ReadPixels(tabs.tab, tabs.name, after));
+		EXPECT_NE(before, after) << "Selected tab label";
+	}
+
+	/*!
+	 * 常に表示する閉じるボタンが、マウスが選択タブの外にあっても描かれていることを確認する
+	 */
+	static void ExpectAlwaysVisibleCloseButton(const OwnerDrawTabs& tabs)
+	{
+		std::vector<COLORREF> away, hovering;
+		ASSERT_NO_FATAL_FAILURE(MovePointerAndRepaint(tabs.tab, tabs.offCenter));
+		ASSERT_NO_FATAL_FAILURE(ReadPixels(tabs.tab, tabs.button, away));
+
+		// 各行の左端と異なる色の画素があれば、一様な背景ではなく何かが描かれている
+		bool painted = false;
+		const int width = tabs.button.right - tabs.button.left;
+		for (size_t i = 0; i < away.size(); ++i) {
+			if (away[i] != away[i - i % width]) {
+				painted = true;
+				break;
+			}
+		}
+		EXPECT_TRUE(painted) << "Always-visible close button";
+
+		ASSERT_NO_FATAL_FAILURE(MovePointerAndRepaint(tabs.tab, tabs.onName));
+		ASSERT_NO_FATAL_FAILURE(ReadPixels(tabs.tab, tabs.button, hovering));
+		EXPECT_EQ(away, hovering) << "Hovering over the name changed the always-visible button";
+	}
+
+	/*!
+	 * 自動表示の閉じるボタンが、選択タブにマウスを載せると現れ、外すと消えることを確認する
+	 */
+	static void ExpectCloseButtonOnHover(const OwnerDrawTabs& tabs)
+	{
+		std::vector<COLORREF> away, hovering, left;
+		ASSERT_NO_FATAL_FAILURE(MovePointerAndRepaint(tabs.tab, tabs.offCenter));
+		ASSERT_NO_FATAL_FAILURE(ReadPixels(tabs.tab, tabs.button, away));
+
+		ASSERT_NO_FATAL_FAILURE(MovePointerAndRepaint(tabs.tab, tabs.onName));
+		ASSERT_NO_FATAL_FAILURE(ReadPixels(tabs.tab, tabs.button, hovering));
+		EXPECT_NE(away, hovering) << "Auto close button appears";
+
+		ASSERT_NO_FATAL_FAILURE(MovePointerAndRepaint(tabs.tab, tabs.offCenter));
+		ASSERT_NO_FATAL_FAILURE(ReadPixels(tabs.tab, tabs.button, left));
+		EXPECT_EQ(away, left) << "Close button after pointer leaves";
+	}
+
+	/*!
+	 * 枠の列とタブ内部の列で、同じ高さの画素の色が違うことを確認する
+	 */
 	static void ExpectEdge(HWND tab, const RECT& item, int edge, int inside)
 	{
+		// 角の丸みや上下の枠を除くため、高さの中央3分の1だけを比較する
 		const int inset = (item.bottom - item.top) / 3;
 		std::vector<COLORREF> border, background;
 		ASSERT_NO_FATAL_FAILURE(ReadPixels(tab, {edge, item.top + inset, edge + 1, item.bottom - inset}, border));
@@ -1632,98 +1785,45 @@ struct TabBarInitializationTest : public ::testing::Test, public EditorTestSuite
 		}
 	}
 
-	void ExpectOwnerDrawPainting(bool darkMode, EDispTabClose closeMode) const
+	/*!
+	 * 選択タブの左右の端に、タブ内部と色の違う線が描かれていることを確認する
+	 *
+	 * 線が選択タブ自身の枠であることは ExpectLaterTabsCannotDrawOverSelection で確認する
+	 */
+	static void ExpectSelectedEdges(const OwnerDrawTabs& tabs)
 	{
-		auto& settings = GetDllShareData().m_Common.m_sTabBar;
-		settings.m_bSameTabWidth = TRUE;
-		settings.m_bDispTabClose = closeMode;
-		ApplySettings(true, darkMode);
-		const auto tab = FindTabControl();
-		ASSERT_THAT(tab, NotNull());
-		ASSERT_TRUE(::IsWindowVisible(tab));
-		ASSERT_NE(::GetWindowLongPtrW(tab, GWL_STYLE) & TCS_OWNERDRAWFIXED, 0);
-		ASSERT_EQ(TabCtrl_GetItemCount(tab), 1);
+		ASSERT_NO_FATAL_FAILURE(MovePointerAndRepaint(tabs.tab, tabs.offCenter));
+		const auto& center = tabs.center;
+		const int inset = std::max(1, static_cast<int>(center.bottom - center.top) / 8);
+		ASSERT_NO_FATAL_FAILURE(ExpectEdge(tabs.tab, center, center.left, center.left + inset));
+		ASSERT_NO_FATAL_FAILURE(ExpectEdge(tabs.tab, center, center.right - 1, center.right - 1 - inset));
+	}
 
-		wchar_t label[] = L"I";
-		TCITEMW item{};
-		item.mask = TCIF_TEXT;
-		item.pszText = label;
-		for (int index = 1; index < 3; ++index) {
-			ASSERT_EQ(TabCtrl_InsertItem(tab, index, &item), index);
-		}
-
-		RECT center{};
-		ASSERT_TRUE(TabCtrl_GetItemRect(tab, 1, &center));
-		const int height = center.bottom - center.top;
-		ASSERT_GE(height, 6);
-		TabCtrl_SetItemSize(tab, 5 * height, height);
-		constexpr UINT repaint = RDW_INVALIDATE | RDW_UPDATENOW;
-		// 先頭・末尾・中央について、全体再描画時の通知の重複と欠落を検出する。
-		for (int selected : {0, 2, 1}) {
+	/*!
+	 * 先頭・中央・末尾の選択で、全タブが1回ずつ通知され、選択タブより後のタブが選択タブへ描けないことを確認する
+	 */
+	static void ExpectLaterTabsCannotDrawOverSelection(HWND tab)
+	{
+		const int original = TabCtrl_GetCurSel(tab);
+		for (int selected = 0; selected < 3; ++selected) {
 			SCOPED_TRACE(selected);
 			TabCtrl_SetCurSel(tab, selected);
 			ASSERT_EQ(TabCtrl_GetCurSel(tab), selected);
-			TabDrawItemProbe probe(tab);
+			RECT selectedRect{};
+			ASSERT_TRUE(TabCtrl_GetItemRect(tab, selected, &selectedRect));
+			TabDrawItemProbe probe(tab, static_cast<UINT>(selected), selectedRect);
 			ASSERT_TRUE(probe.Attach());
-			ASSERT_TRUE(::RedrawWindow(tab, nullptr, nullptr, repaint));
+			ASSERT_NO_FATAL_FAILURE(Repaint(tab));
+
+			// 通知の重複と欠落を検出する
 			EXPECT_THAT(probe.drawnItems, ::testing::UnorderedElementsAre(0u, 1u, 2u));
+			// 非選択タブは背景を自分の矩形より広く描くため、後から描くタブが選択タブの枠を上書きできないことを確認する
+			EXPECT_TRUE(probe.laterTabsDrawable) << "A tab notified after the selected tab cannot paint itself";
+			EXPECT_FALSE(probe.selectedDrawableFromLaterTabs) << "A tab notified after the selected tab can paint over it";
 		}
-
-		ASSERT_TRUE(TabCtrl_GetItemRect(tab, 1, &center));
-		const int midX = (center.left + center.right) / 2;
-		const int midY = (center.top + center.bottom) / 2;
-		const RECT name{center.left + 2, center.top + 2, midX, center.bottom - 2};
-		const RECT button{center.right - height, name.top, center.right - 2, name.bottom};
-		// 短い名前と等幅タブで、文字の切り詰めやタブ幅の変化を比較から除く。
-		std::vector<COLORREF> before, after;
-		::SendMessageW(tab, WM_MOUSEMOVE, 0, MAKELPARAM(center.left - 4, midY));
-		ASSERT_TRUE(::RedrawWindow(tab, nullptr, nullptr, repaint));
-		ASSERT_NO_FATAL_FAILURE(ReadPixels(tab, name, before));
-		wchar_t otherLabel[] = L"W";
-		item.pszText = otherLabel;
-		ASSERT_TRUE(TabCtrl_SetItem(tab, 1, &item));
-		ASSERT_TRUE(::RedrawWindow(tab, nullptr, nullptr, repaint));
-		ASSERT_NO_FATAL_FAILURE(ReadPixels(tab, name, after));
-		EXPECT_NE(before, after) << "Selected tab label";
-
-		std::vector<COLORREF> buttonAway;
-		ASSERT_NO_FATAL_FAILURE(ReadPixels(tab, button, buttonAway));
-		::SendMessageW(tab, WM_MOUSEMOVE, 0, MAKELPARAM(midX, midY));
-		ASSERT_TRUE(::RedrawWindow(tab, nullptr, nullptr, repaint));
-		ASSERT_NO_FATAL_FAILURE(ReadPixels(tab, button, after));
-		if (closeMode == DISPTABCLOSE_AUTO) {
-			EXPECT_NE(buttonAway, after) << "Auto close button appears";
-		} else {
-			// マウスが外にある時点で、ボタンの背景と異なる「×」の画素がある。
-			bool hasInk = false;
-			const int width = button.right - button.left;
-			for (size_t i = 0; i < buttonAway.size(); ++i) {
-				if (buttonAway[i] != buttonAway[i - i % width]) {
-					hasInk = true;
-					break;
-				}
-			}
-			EXPECT_TRUE(hasInk) << "Always-visible close button";
-			EXPECT_EQ(buttonAway, after) << "Hovering over the name changed the always-visible button";
-		}
-
-		const int inset = std::max(1, height / 8);
-		ExpectEdge(tab, center, center.left, center.left + inset);
-		ExpectEdge(tab, center, center.right - 1, center.right - 1 - inset);
-		ASSERT_NO_FATAL_FAILURE(ReadPixels(tab, center, before));
-		for (int neighbor : {0, 2}) {
-			SCOPED_TRACE(neighbor);
-			RECT adjacent{};
-			ASSERT_TRUE(TabCtrl_GetItemRect(tab, neighbor, &adjacent));
-			ASSERT_TRUE(::RedrawWindow(tab, &adjacent, nullptr, repaint | RDW_ERASE));
-			ASSERT_NO_FATAL_FAILURE(ReadPixels(tab, center, after));
-			EXPECT_EQ(before, after) << "Selected tab changed after neighbor repaint";
-		}
-
-		::SendMessageW(tab, WM_MOUSEMOVE, 0, MAKELPARAM(center.left - 4, midY));
-		ASSERT_TRUE(::RedrawWindow(tab, nullptr, nullptr, repaint));
-		ASSERT_NO_FATAL_FAILURE(ReadPixels(tab, button, after));
-		EXPECT_EQ(buttonAway, after) << "Close button after pointer leaves";
+		// 呼び出し元が選んでいたタブへ戻す
+		TabCtrl_SetCurSel(tab, original);
+		ASSERT_NO_FATAL_FAILURE(Repaint(tab));
 	}
 };
 
@@ -1787,29 +1887,49 @@ TEST_F(TabBarInitializationTest, LightTabKeepsLibraryPaintingAfterDarkModeSwitch
 }
 
 /*!
- * ライトの閉じるボタンありの描画で、選択タブの名前・閉じるボタン・左右の枠を維持する
+ * ライトの閉じるボタンを常に表示する描画で、選択タブの名前・閉じるボタン・左右の枠を維持する
  */
 TEST_F(TabBarInitializationTest, LightOwnerDrawTabsShowSelectedLabelButtonAndEdges)
 {
-	ASSERT_NO_FATAL_FAILURE(ExpectOwnerDrawPainting(false, DISPTABCLOSE_ALLWAYS));
-}
-
-TEST_F(TabBarInitializationTest, LightOwnerDrawTabsShowCloseButtonOnHover)
-{
-	ASSERT_NO_FATAL_FAILURE(ExpectOwnerDrawPainting(false, DISPTABCLOSE_AUTO));
+	OwnerDrawTabs tabs;
+	ASSERT_NO_FATAL_FAILURE(PrepareOwnerDrawTabs(false, DISPTABCLOSE_ALLWAYS, tabs));
+	ASSERT_NO_FATAL_FAILURE(ExpectSelectedLabelPainted(tabs));
+	ASSERT_NO_FATAL_FAILURE(ExpectAlwaysVisibleCloseButton(tabs));
+	ASSERT_NO_FATAL_FAILURE(ExpectSelectedEdges(tabs));
+	ASSERT_NO_FATAL_FAILURE(ExpectLaterTabsCannotDrawOverSelection(tabs.tab));
 }
 
 /*!
- * ダークの閉じるボタンありの描画で、選択タブの名前・閉じるボタン・左右の枠を維持する
+ * ライトの閉じるボタンを自動表示する描画で、選択タブにマウスを載せると閉じるボタンが現れる
+ */
+TEST_F(TabBarInitializationTest, LightOwnerDrawTabsShowCloseButtonOnHover)
+{
+	OwnerDrawTabs tabs;
+	ASSERT_NO_FATAL_FAILURE(PrepareOwnerDrawTabs(false, DISPTABCLOSE_AUTO, tabs));
+	ASSERT_NO_FATAL_FAILURE(ExpectCloseButtonOnHover(tabs));
+}
+
+/*!
+ * ダークの閉じるボタンを常に表示する描画で、選択タブの名前・閉じるボタン・左右の枠を維持する
  */
 TEST_F(TabBarInitializationTest, DarkOwnerDrawTabsShowSelectedLabelButtonAndEdges)
 {
-	ASSERT_NO_FATAL_FAILURE(ExpectOwnerDrawPainting(true, DISPTABCLOSE_ALLWAYS));
+	OwnerDrawTabs tabs;
+	ASSERT_NO_FATAL_FAILURE(PrepareOwnerDrawTabs(true, DISPTABCLOSE_ALLWAYS, tabs));
+	ASSERT_NO_FATAL_FAILURE(ExpectSelectedLabelPainted(tabs));
+	ASSERT_NO_FATAL_FAILURE(ExpectAlwaysVisibleCloseButton(tabs));
+	ASSERT_NO_FATAL_FAILURE(ExpectSelectedEdges(tabs));
+	ASSERT_NO_FATAL_FAILURE(ExpectLaterTabsCannotDrawOverSelection(tabs.tab));
 }
 
+/*!
+ * ダークの閉じるボタンを自動表示する描画で、選択タブにマウスを載せると閉じるボタンが現れる
+ */
 TEST_F(TabBarInitializationTest, DarkOwnerDrawTabsShowCloseButtonOnHover)
 {
-	ASSERT_NO_FATAL_FAILURE(ExpectOwnerDrawPainting(true, DISPTABCLOSE_AUTO));
+	OwnerDrawTabs tabs;
+	ASSERT_NO_FATAL_FAILURE(PrepareOwnerDrawTabs(true, DISPTABCLOSE_AUTO, tabs));
+	ASSERT_NO_FATAL_FAILURE(ExpectCloseButtonOnHover(tabs));
 }
 
 
